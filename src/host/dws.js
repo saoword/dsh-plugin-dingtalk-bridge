@@ -74,6 +74,40 @@ function resolveNodeShim(command) {
   return { command: nodePath, prefix: [scriptPath] }
 }
 
+/**
+ * 从 npm 垫片定位它背后真正的二进制（vendor/dws.exe）。
+ *
+ * 为什么要绕开垫片：垫片 `bin/dws.js` 里是
+ *   `spawn(binaryPath, argv, { stdio: 'inherit' })`
+ * 它没有传 `windowsHide`，而 dws.exe 是控制台子系统程序（PE Subsystem=3），
+ * 于是 Windows 会给它新建一个可见的控制台窗口——表现为任务栏/桌面上反复弹出
+ * `...\vendor\dws.exe` 窗口，关掉又弹。直接 spawn 二进制并带 `windowsHide: true`
+ * 就没有这个窗口（已实测对照）。
+ *
+ * @returns {string} vendor 二进制的绝对路径，找不到返回 ''。
+ */
+export function resolveVendorBinary(command) {
+  if (process.platform !== 'win32') return ''
+  const target = whichSync(command)
+  if (target === '') return ''
+  // 已经是二进制本身（用户直接配了 .exe 路径）时无需再解析。
+  if (/\.exe$/i.test(target)) return target
+  if (!/\.(cmd|bat)$/i.test(target)) return ''
+  let text = ''
+  try {
+    text = readFileSync(target, 'utf8')
+  } catch {
+    return ''
+  }
+  const match = /"?%[~]?dp0%?\\?([^"\r\n]+?\.(?:js|mjs|cjs))"?/.exec(text)
+  if (!match) return ''
+  const scriptPath = join(dirname(target), match[1])
+  // 垫片指向 <pkg>/bin/entry.js，二进制在 <pkg>/vendor/dws.exe。
+  const packageRoot = dirname(dirname(scriptPath))
+  const binary = join(packageRoot, 'vendor', 'dws.exe')
+  return existsSync(binary) ? binary : ''
+}
+
 /** cmd.exe 单参数引用：含空格或特殊字符时用双引号包裹，内层引号按 cmd 规则转义为 \"。 */
 function quoteForCmd(value) {
   const text = String(value)
@@ -111,7 +145,11 @@ export function spawnDws(command, args, options = {}) {
   }
 
   if (process.platform === 'win32' && !/\.exe$/i.test(resolved)) {
-    // 首选：直接跑 .cmd 垫片背后的 node 入口，参数原样透传（含空格的中文不会丢）。
+    // 首选：直接跑垫片背后的 vendor 二进制，绕开 bin/dws.js 那层没有 windowsHide 的
+    // spawn，避免 dws.exe 弹出可见控制台窗口；参数原样透传，含空格的中文不会丢。
+    const vendor = resolveVendorBinary(resolved)
+    if (vendor) return spawn(vendor, argv, spawnOptions)
+
     const shim = resolveNodeShim(resolved)
     if (shim) return spawn(shim.command, [...shim.prefix, ...argv], spawnOptions)
 

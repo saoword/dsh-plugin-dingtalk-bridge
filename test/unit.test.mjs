@@ -8,7 +8,7 @@ import { dirname, join } from 'node:path'
 
 import { DingTalkBridgeService, buildSendArgs, composeReplyBody, detectMessageKind, extractEventText, extractImageRefs, buildInstallArgs, isDuplicateSendFailure, looksLikeJsonEnvelope, looksLikeMissingCommand, sniffImageMediaType, stripImageMarkers, planReplyParts } from '../src/host/service.js'
 import { applyRepetitionPenalty, buildSuggestPrompt, buildStreamOptions, cleanReply, findRepeatedReply, isAckMessage, normalizeReply, parseSuggestion, replySimilarity } from '../src/host/suggest.js'
-import { createLineReader, describeFailure, parseLooseJson } from '../src/host/dws.js'
+import { createLineReader, describeFailure, parseLooseJson, resolveVendorBinary } from '../src/host/dws.js'
 import { extractTarGz, tarballUrl } from '../src/host/dws-tar.js'
 
 const home = await mkdtemp(join(tmpdir(), 'dingtalk-bridge-test-'))
@@ -134,6 +134,44 @@ test('describeFailure 优先给出可读错误', () => {
   assert.equal(describeFailure({ code: 1, stdout: '{"ok":false,"error":{"message":"boom"}}', stderr: '' }), 'boom')
   assert.equal(describeFailure({ code: 7, stdout: '', stderr: 'network down' }), 'network down')
   assert.match(describeFailure({ code: 2, stdout: '', stderr: '' }), /退出码 2/)
+})
+
+test('resolveVendorBinary 从 npm 垫片解析出 vendor 二进制，绕开会弹控制台窗口的垫片', async () => {
+  // npm 的 bin/dws.js 用 stdio:"inherit" 且不带 windowsHide 起 vendor\dws.exe，
+  // 而 dws.exe 是控制台程序 → Windows 会给它弹出可见控制台窗口（关掉又弹）。
+  // 所以必须优先直连 vendor 二进制，别再走那层垫片。
+  const root = await mkdtemp(join(tmpdir(), 'dws-vendor-'))
+  const pkg = join(root, 'node_modules', 'dingtalk-workspace-cli')
+  const binDir = join(pkg, 'bin')
+  const vendorDir = join(pkg, 'vendor')
+  await mkdir(binDir, { recursive: true })
+  await mkdir(vendorDir, { recursive: true })
+  await writeFile(join(binDir, 'dws.js'), '#!/usr/bin/env node\n', 'utf8')
+  const binary = join(vendorDir, 'dws.exe')
+  await writeFile(binary, 'stub', 'utf8')
+  const cmd = join(binDir, 'dws.cmd')
+  await writeFile(cmd, '@IF EXIST "%~dp0\\node.exe" (\r\n  "%~dp0\\node.exe"  "%~dp0\\dws.js" %*\r\n)\r\n', 'utf8')
+
+  if (process.platform !== 'win32') {
+    // 非 Windows 不解析垫片，返回空串让调用方回退到常规路径。
+    assert.equal(resolveVendorBinary(cmd), '')
+    await rm(root, { recursive: true, force: true })
+    return
+  }
+  assert.equal(resolveVendorBinary(cmd), binary)
+
+  // vendor 二进制不存在时必须回退，不能把不存在的路径丢给 spawn。
+  await rm(binary)
+  assert.equal(resolveVendorBinary(cmd), '')
+  await rm(root, { recursive: true, force: true })
+})
+
+test('resolveVendorBinary 对已指向 .exe 的配置和找不到的命令都安全', () => {
+  if (process.platform !== 'win32') return
+  const exe = 'C:\\Windows\\System32\\ping.exe'
+  assert.equal(resolveVendorBinary(exe), exe)
+  // 解析不到时返回空串而不是抛异常。
+  assert.equal(resolveVendorBinary('dws-command-that-does-not-exist-xyz'), '')
 })
 
 // ------------------------------------------------------------------ 事件解析
