@@ -30,7 +30,10 @@ export function apply(ctx, config) {
       ctx.webServer.register({
         kind: 'prefix',
         path: ROUTE_PREFIX,
-        handler: (req, res) => service.handleHttp(ctx, req, res),
+        // DSH 0.2.3+：路由默认 'required' 认证，未认证请求在路由层就被挡下，
+        // 认证通过后宿主把 Peer 作为第三个参数传进来。
+        auth: 'required',
+        handler: (req, res, peer) => service.handleHttp(ctx, req, res, peer),
       }),
     'dingtalk-bridge: http routes',
   )

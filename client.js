@@ -1638,6 +1638,16 @@ window.__ModuleLoader__.load({
 
       const handleDismiss = useCallback((id) => postAction({ type: 'dismiss', id }), [])
 
+      // 一键忽略：宿主新增的 dismiss-all，一次把所有待确认消息都标成已忽略。
+      const handleDismissAll = useCallback(async () => {
+        setBusyId('all')
+        try {
+          return await postAction({ type: 'dismiss-all' })
+        } finally {
+          setBusyId('')
+        }
+      }, [])
+
       const toggleAuto = useCallback((next) => postAction({ type: 'set-auto-reply', enabled: next }), [])
 
       const tabs = [
@@ -1835,6 +1845,31 @@ window.__ModuleLoader__.load({
                 )
               : null,
           ),
+          // 一键忽略：只在确实有「待回复」时出现，避免按钮常驻却没东西可点。
+          counts.pending > 0
+            ? h(
+                Button,
+                {
+                  size: 'sm',
+                  variant: 'ghost',
+                  disabled: busyId !== '',
+                  title: '把所有待确认的消息一次性标记为已忽略，不会回复、也不会删除消息',
+                  onClick: () => {
+                    const total = counts.pending
+                    if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
+                      if (
+                        !window.confirm(
+                          `确定忽略全部 ${total} 条待确认消息吗？\n\n它们会从「待回复」里移除，不会回复发送者，也不会删除这些消息记录。`,
+                        )
+                      )
+                        return
+                    }
+                    return handleDismissAll()
+                  },
+                },
+                `全部忽略 ${counts.pending}`,
+              )
+            : null,
           h(
             Button,
             {
@@ -2130,6 +2165,22 @@ window.__ModuleLoader__.load({
         setValue('')
       }
 
+      // 一键忽略：待确认弹框里最想要的就是「别一条条点了」，一次清空全部待确认。
+      const dismissAll = async () => {
+        const total = pending.length
+        if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
+          if (!window.confirm(`确定忽略全部 ${total} 条待确认消息吗？\n\n不会回复发送者，也不会删除这些消息记录。`)) return
+        }
+        setBusy(true)
+        try {
+          await postAction({ type: 'dismiss-all' })
+          setValue('')
+          setIndex(0)
+        } finally {
+          setBusy(false)
+        }
+      }
+
       const regenerate = async () => {
         setBusy(true)
         try {
@@ -2219,6 +2270,9 @@ window.__ModuleLoader__.load({
             h('span', { className: 'dsh-dt-hint' }, 'Tab 补全建议', h('span', { className: 'dsh-dt-kbd' }, 'Enter'), '发送'),
             h('div', { className: 'dsh-dt-spacer' }),
             h(Button, { size: 'sm', variant: 'ghost', disabled: busy, onClick: regenerate }, '换一条建议'),
+            pending.length > 1
+              ? h(Button, { size: 'sm', variant: 'ghost', disabled: busy, onClick: dismissAll }, `全部忽略 ${pending.length}`)
+              : null,
             h(Button, { size: 'sm', variant: 'ghost', disabled: busy, onClick: dismiss }, '忽略'),
           ),
         ),

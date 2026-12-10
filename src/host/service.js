@@ -21,7 +21,7 @@ import { buildSuggestPrompt, generateSuggestion, formatClock } from './suggest.j
 
 export const ROUTE_PREFIX = '/api/dingtalk-bridge'
 /** 每次改动宿主行为就换个标记：界面与 http-debug.log 都会带上，用来确认「跑的是新代码」。 */
-export const HOST_BUILD = '0.4.9-20261126T1055'
+export const HOST_BUILD = '0.4.9-20261210T1602'
 
 /** 私信（单聊）全部消息。 */
 const O2O_KEY = 'user_im_message_receive_o2o_all'
@@ -2434,8 +2434,8 @@ export class DingTalkBridgeService {
 
   // ---------------------------------------------------------------------- HTTP
 
-  handleHttp(ctx, req, res) {
-    this.dispatchHttp(ctx, req, res).catch((error) => {
+  handleHttp(ctx, req, res, peer) {
+    this.dispatchHttp(ctx, req, res, peer).catch((error) => {
       try {
         res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' })
         res.end(JSON.stringify({ ok: false, error: String(error?.message || error) }))
@@ -2445,15 +2445,51 @@ export class DingTalkBridgeService {
     })
   }
 
-  async dispatchHttp(ctx, req, res) {
+  /**
+   * 判断本次请求是否已被宿主准入。
+   *
+   * DSH 0.2.3 起 Connection 移除了 `requestRejection`：路由改成由
+   * `webServer.register({ auth })` 声明（默认 'required'）在路由层完成认证，
+   * 命中后把 Peer 作为 handler 的第三个参数交进来，未认证请求根本到不了这里。
+   * 因此这里按「新 API 优先、旧 API 兜底、都没有就放行」的顺序兼容，
+   * 绝不再因为拿不到旧方法就把请求判成 503。
+   */
+  admitHttpRequest(ctx, req, peer) {
+    // 0.2.3+：宿主已准入并把 Peer 传进来，直接认为通过。
+    if (peer && peer.principal) return { ok: true, peer }
+
     const connection = ctx?.get?.('connection')
-    if (!connection || typeof connection.requestRejection !== 'function') {
-      this.sendJson(res, 503, { ok: false, error: 'connection service unavailable' })
-      return
+    if (connection) {
+      if (typeof connection.requestRejection === 'function') {
+        // 旧版宿主（< 0.2.3）：保留原有 Host/Origin 检查。
+        const rejection = connection.requestRejection(req)
+        if (rejection !== undefined) return { ok: false, status: Number(rejection) || 403 }
+        return { ok: true }
+      }
+      if (typeof connection.admit === 'function') {
+        try {
+          const admission = connection.admit({
+            headers: req.headers ?? {},
+            method: req.method,
+            url: req.url,
+            socket: req.socket,
+          })
+          if (admission && admission.peer) return { ok: true, peer: admission.peer }
+          if (admission && admission.rejection) {
+            return { ok: false, status: Number(admission.rejection) || 403 }
+          }
+        } catch {
+          // 准入判定异常时不拦：路由已由 webServer 的 required 认证把过关。
+        }
+      }
     }
-    const rejection = connection.requestRejection(req)
-    if (rejection !== undefined) {
-      const status = Number(rejection) || 403
+    return { ok: true }
+  }
+
+  async dispatchHttp(ctx, req, res, peer) {
+    const admitted = this.admitHttpRequest(ctx, req, peer)
+    if (!admitted.ok) {
+      const status = admitted.status
       const detail = `rejected site=${req.headers?.['sec-fetch-site'] ?? '-'} origin=${req.headers?.origin ?? '-'} host=${req.headers?.host ?? '-'}`
       this.noteRequest(String(req.method ?? 'GET'), String(req.url ?? '/'), status, detail)
       this.sendJson(res, status, { ok: false, error: status === 401 ? 'unauthorized' : 'forbidden' })
@@ -2707,6 +2743,30 @@ export class DingTalkBridgeService {
           await this.saveState()
         }
         return { ok: true }
+      }
+
+      // 一键忽略：把当前所有「待人工确认」的消息统统一条条地标记为已忽略。
+      //
+      // 与逐条 dismiss 完全同语义（只写 dismissed / status，不删消息、不碰其他字段），
+      // 差别只是省得用户一条条点。判定条件必须和 snapshot() 里 pending 的口径
+      // 以及客户端 needsConfirm() 完全一致，否则会出现「按钮点了但计数不掉」。
+      case 'dismiss-all': {
+        let count = 0
+        for (const record of this.state.messages) {
+          if (!record || record.dismissed) continue
+          if (record.needsHuman !== true) continue
+          if (record.reply && record.reply.ok) continue
+          if (record.status === 'replied') continue
+          record.dismissed = true
+          if (record.status === 'needs-human') record.status = 'waiting'
+          count += 1
+        }
+        // 一条都没命中就不用落盘，免得白写一次状态文件。
+        if (count > 0) {
+          this.broadcast()
+          await this.saveState()
+        }
+        return { ok: true, count }
       }
 
       case 'clear-inbox': {
