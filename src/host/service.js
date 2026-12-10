@@ -17,11 +17,18 @@ import {
 import QRCode from 'qrcode'
 import { extractTarGz, tarballUrl } from './dws-tar.js'
 
-import { buildSuggestPrompt, generateSuggestion, formatClock } from './suggest.js'
+import {
+  applyRepetitionPenalty,
+  buildSuggestPrompt,
+  findRepeatedReply,
+  generateSuggestion,
+  formatClock,
+  isAckMessage,
+} from './suggest.js'
 
 export const ROUTE_PREFIX = '/api/dingtalk-bridge'
 /** 每次改动宿主行为就换个标记：界面与 http-debug.log 都会带上，用来确认「跑的是新代码」。 */
-export const HOST_BUILD = '0.4.9-20261210T1602'
+export const HOST_BUILD = '0.5.0-20261210T1915'
 
 /** 私信（单聊）全部消息。 */
 const O2O_KEY = 'user_im_message_receive_o2o_all'
@@ -352,6 +359,14 @@ export class DingTalkBridgeService {
       autoReply: asBool(config.autoReply, false),
       autoSuggest: asBool(config.autoSuggest, true),
       minConfidence: asNumber(config.minConfidence, 0.72, 0, 1),
+      // 重复回复降权：相似度 ≥ dupThreshold 时按 dupPenalty 打折置信度，让它自然掉到阈值下转人工。
+      // dupThreshold 为 0 表示关闭该功能。
+      dupThreshold: asNumber(config.dupThreshold, 0.85, 0, 1),
+      dupPenalty: asNumber(config.dupPenalty, 0.35, 0, 0.9),
+      dupWindow: Math.round(asNumber(config.dupWindow, 3, 1, 10)),
+      dupOnlyOnAck: asBool(config.dupOnlyOnAck, true),
+      dupAckMaxLength: Math.round(asNumber(config.dupAckMaxLength, 6, 2, 20)),
+      dupMinLength: Math.round(asNumber(config.dupMinLength, 8, 4, 40)),
       contextMessages: Math.round(asNumber(config.contextMessages, 5, 1, 20)),
     // 每个消息来源（私信按发送人、群 @ 按群）各自维护的滑动窗口长度。
     // 这个数字同时决定「存多少」和「喂给模型多少」——只有一个口径，避免两处配置打架。
@@ -1974,10 +1989,75 @@ export class DingTalkBridgeService {
     this.windows.set(key, list.length > size ? list.slice(-size) : list)
   }
 
+  /**
+   * 取本来源窗口里「早于这条消息」的条目。
+   * 只看当前消息之前的：比它晚的消息当时的模型不可能见过，拿来回溯判重会误伤。
+   */
   windowEntries(record) {
     const list = this.windows.get(this.windowKeyOf(record)) || []
     const currentId = String(record?.messageId ?? '') || String(record?.id ?? '')
     return list.filter((item) => item.at <= Number(record?.at) && item.key !== currentId && item.key !== String(record?.id ?? ''))
+  }
+
+  /**
+   * 评估「这次的回复是不是又在重复上一条」。
+   * 命中时返回打折后的置信度；不命中时原样返回，调用方永远可以无脑用 `repeat.confidence`。
+   *
+   * 三个条件同时成立才降权：① 功能没被关掉（dupThreshold > 0）；
+   * ② 需要时对方这次是确认语句；③ 窗口里我最近几条回复有一条足够相似。
+   * @returns {{confidence:number, rawConfidence:number, applied:boolean, penalty:number, similarity:number, threshold:number, ack:boolean, matched:string}}
+   */
+  assessRepetition(record, replyText, rawConfidence) {
+    const base = Number.isFinite(rawConfidence) ? rawConfidence : 0
+    const threshold = Math.min(1, Math.max(0, Number(this.config.dupThreshold) || 0))
+    const plain = {
+      confidence: base,
+      rawConfidence: base,
+      applied: false,
+      penalty: 0,
+      similarity: 0,
+      threshold,
+      ack: false,
+      matched: '',
+    }
+    // 0 = 功能关闭；阈值到 1 时只有完全一模一样才算重复。
+    if (!(threshold > 0) || String(replyText ?? '').trim() === '') return plain
+
+    const ack = isAckMessage(record?.text, { maxLength: this.config.dupAckMaxLength })
+    if (this.config.dupOnlyOnAck && !ack) return plain
+
+    // 只比对「我发出去的」回复，且只往回看 dupWindow 条 —— 窗口本身就不长，
+    // 再往前翻的回复早就被挤出上下文了，拿来比较意义不大。
+    const history = this.windowEntries(record)
+      .filter((item) => item.direction === 'out')
+      .slice(-Math.max(1, this.config.dupWindow))
+      .map((item) => item.text)
+    if (history.length === 0) return { ...plain, ack }
+
+    const found = findRepeatedReply(replyText, history, {
+      threshold,
+      minLength: this.config.dupMinLength,
+    })
+    if (!found) return { ...plain, ack }
+
+    const scored = applyRepetitionPenalty({
+      confidence: base,
+      similarity: found.similarity,
+      threshold,
+      penalty: this.config.dupPenalty,
+    })
+    if (!scored.applied) return { ...plain, ack, similarity: found.similarity, matched: found.matched }
+
+    return {
+      confidence: scored.confidence,
+      rawConfidence: base,
+      applied: true,
+      penalty: scored.penalty,
+      similarity: found.similarity,
+      threshold,
+      ack,
+      matched: found.matched,
+    }
   }
 
   /** 状态文件里存下所有窗口，重启后上下文不丢。 */
@@ -2205,11 +2285,18 @@ export class DingTalkBridgeService {
     const current = this.findMessage(id)
     if (!current) return
 
+    // 重复回复检测：对方只是回了句「好的」，而我这句回复和之前几条几乎一样 ——
+    // 说明模型在原地打转。这里不打回重写（重试既慢又可能再次重复），
+    // 而是给这次置信度打折，让它自己掉到自动回复阈值以下转人工。
+    const repeat = this.assessRepetition(current, result.reply, result.confidence)
+
     current.suggestion = {
       text: result.reply,
       // 模型给出的「多条消息」：界面上会提示将分几条发送，自动回复时按顺序依次发出。
       replies: Array.isArray(result.replies) && result.replies.length > 0 ? result.replies : [result.reply].filter(Boolean),
-      confidence: result.confidence,
+      confidence: repeat.confidence,
+      rawConfidence: result.confidence,
+      repeat,
       needsHuman: result.needsHuman,
       reason: result.reason,
       model: result.model,
@@ -2224,7 +2311,7 @@ export class DingTalkBridgeService {
       !result.ok ||
       result.reply.trim() === '' ||
       result.needsHuman ||
-      result.confidence < this.config.minConfidence
+      repeat.confidence < this.config.minConfidence
 
     // 手动触发的「换一条建议 / 生成建议」只更新建议本身，绝不代替用户发送。
     if (manual) {
@@ -2688,6 +2775,23 @@ export class DingTalkBridgeService {
         return { ok: true }
       }
 
+      case 'set-dup-threshold': {
+        // 允许 0：页面滑杆拖到最小值即「关闭重复检测」，比再去配置里改 dupThreshold 方便。
+        const value = Math.round(asNumber(payload.value, this.config.dupThreshold, 0, 1) * 100) / 100
+        this.config.dupThreshold = value
+        this.broadcast()
+        await this.saveState()
+        return { ok: true }
+      }
+
+      case 'set-dup-penalty': {
+        const value = Math.round(asNumber(payload.value, this.config.dupPenalty, 0, 0.9) * 100) / 100
+        this.config.dupPenalty = value
+        this.broadcast()
+        await this.saveState()
+        return { ok: true }
+      }
+
       // 上下文窗口长度：每个来源各留最近 N 条，改动立即生效并落盘。
       // 喂给模型的条数同步跟着变（只有一个口径，不存在「存 20 喂 6」）。
       case 'set-window-messages': {
@@ -2876,6 +2980,10 @@ export class DingTalkBridgeService {
       autoSuggest: this.config.autoSuggest,
       notifyModal: this.config.notifyModal,
       minConfidence: this.config.minConfidence,
+      dupThreshold: this.config.dupThreshold,
+      dupPenalty: this.config.dupPenalty,
+      dupWindow: this.config.dupWindow,
+      dupOnlyOnAck: this.config.dupOnlyOnAck,
       contextMessages: this.config.contextMessages,
       windowMessages: this.config.windowMessages,
       windowCount: this.windows.size,
@@ -2994,6 +3102,13 @@ export class DingTalkBridgeService {
         if (typeof payload.minConfidence === 'number' && payload.minConfidence > 0 && payload.minConfidence <= 1) {
           this.config.minConfidence = payload.minConfidence
         }
+        // 重复回复阈值/力度：两端的滑杆改过就以此为准，没存过则沿用配置里的默认值。
+        if (typeof payload.dupThreshold === 'number' && payload.dupThreshold >= 0 && payload.dupThreshold <= 1) {
+          this.config.dupThreshold = payload.dupThreshold
+        }
+        if (typeof payload.dupPenalty === 'number' && payload.dupPenalty >= 0 && payload.dupPenalty <= 0.9) {
+          this.config.dupPenalty = payload.dupPenalty
+        }
         if (typeof payload.windowMessages === 'number' && payload.windowMessages >= 2 && payload.windowMessages <= 20) {
           this.config.windowMessages = Math.round(payload.windowMessages)
           // 读档后同样保持一个口径：喂多少条 == 窗口多大。
@@ -3021,6 +3136,8 @@ export class DingTalkBridgeService {
       autoReplyTouched: this.state.autoReplyTouched,
       autoReplyAt: Number(this.state.autoReplyAt) || 0,
       minConfidence: this.config.minConfidence,
+      dupThreshold: this.config.dupThreshold,
+      dupPenalty: this.config.dupPenalty,
       windowMessages: this.config.windowMessages,
       // 自动安装后 dwsPath 会指向 npm 全局包里的 vendor 可执行文件；记下来，
       // 否则重启后 PATH 里没有 dws 又会退回「未安装」。

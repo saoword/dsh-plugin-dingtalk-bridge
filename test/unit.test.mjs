@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 
 import { DingTalkBridgeService, buildSendArgs, composeReplyBody, detectMessageKind, extractEventText, extractImageRefs, buildInstallArgs, isDuplicateSendFailure, looksLikeJsonEnvelope, looksLikeMissingCommand, sniffImageMediaType, stripImageMarkers, planReplyParts } from '../src/host/service.js'
-import { buildSuggestPrompt, buildStreamOptions, cleanReply, parseSuggestion } from '../src/host/suggest.js'
+import { applyRepetitionPenalty, buildSuggestPrompt, buildStreamOptions, cleanReply, findRepeatedReply, isAckMessage, normalizeReply, parseSuggestion, replySimilarity } from '../src/host/suggest.js'
 import { createLineReader, describeFailure, parseLooseJson } from '../src/host/dws.js'
 import { extractTarGz, tarballUrl } from '../src/host/dws-tar.js'
 
@@ -1707,4 +1707,194 @@ test('喂给模型的条数跟着滑动窗口走，旧的 contextMessages 不再
     shrunk.map((item) => item.text),
     ['第 3 句'],
   )
+})
+
+// ------------------------------------------------------------------ 重复回复检测
+
+test('normalizeReply 剥掉 @占位符、表情与标点', () => {
+  assert.equal(normalizeReply('<@张三> 好的，收到！'), '好的收到')
+  assert.equal(normalizeReply('[微笑] 收到'), '收到')
+  assert.equal(normalizeReply('  OK  '), 'ok')
+  assert.equal(normalizeReply(''), '')
+})
+
+test('replySimilarity 完全一致为 1，不相关为 0，超短只认完全相等', () => {
+  assert.equal(replySimilarity('我下午看下再回复你', '我下午看下再回复你'), 1)
+  assert.equal(replySimilarity('我下午看下再回复你', '我下午看下再回复你。'), 1)
+  assert.ok(replySimilarity('我下午看完再回复你', '我下午看完之后再回复你') > 0.75)
+  assert.ok(replySimilarity('我下午看下再回复你', '明天上午开会') < 0.3)
+  assert.equal(replySimilarity('好', '好'), 1)
+  assert.equal(replySimilarity('好', '行'), 0)
+})
+
+test('isAckMessage 只认纯确认语句，问句/数字/转折一律不算', () => {
+  for (const text of ['好的', '好的呀', '收到', '收到了', '谢谢啦', 'OK', '行吧', '辛苦了']) {
+    assert.equal(isAckMessage(text), true, `${text} 应视为确认语句`)
+  }
+  for (const text of ['在吗？', '好的，把周报发我', '好的 明天 3 点开会', '2024 收到', '收到 https://a.com', '', '好的但是要改下']) {
+    assert.equal(isAckMessage(text), false, `${text} 不应视为确认语句`)
+  }
+  // 超长保护：默认 6 个字以上直接不算确认，可通过 maxLength 放宽。
+  assert.equal(isAckMessage('好的呀呀呀呀呀', { maxLength: 6 }), false)
+  assert.equal(isAckMessage('好的呀呀呀呀呀', { maxLength: 10 }), true)
+})
+
+test('findRepeatedReply 命中相同/高度相似的回复，短句需完全一致', () => {
+  const history = ['好的，有问题随时找我', '我下午看完再回复你', '收到']
+  assert.equal(findRepeatedReply('我下午看完再回复你', history, { threshold: 0.85 }).similarity, 1)
+  assert.equal(findRepeatedReply('我下午看完再回复你', history, { threshold: 0.85 }).matched, '我下午看完再回复你')
+  assert.ok(findRepeatedReply('我下午看完后再回复你', history, { threshold: 0.8 }).similarity > 0.8)
+  assert.equal(findRepeatedReply('明天上午十点开会', history, { threshold: 0.85 }), null)
+  // 短句非完全一致：不做 bigram 比较，避免「好的/好」被误判成重复。
+  assert.equal(findRepeatedReply('好', ['好的'], { threshold: 0.85 }), null)
+  assert.equal(findRepeatedReply('收到', ['收到'], { threshold: 0.85 }).similarity, 1)
+  assert.equal(findRepeatedReply('我下午看完再回复你', [], { threshold: 0.85 }), null)
+})
+
+test('applyRepetitionPenalty 按相似度打折，刚过阈值几乎不降权', () => {
+  // 低于阈值：不动置信度。
+  const low = applyRepetitionPenalty({ confidence: 0.9, similarity: 0.5, threshold: 0.85, penalty: 0.35 })
+  assert.equal(low.applied, false)
+  assert.equal(low.confidence, 0.9)
+
+  // 完全重复：打满力度（0.9 × (1-0.35) = 0.585）。
+  const full = applyRepetitionPenalty({ confidence: 0.9, similarity: 1, threshold: 0.85, penalty: 0.35 })
+  assert.equal(full.applied, true)
+  assert.ok(Math.abs(full.confidence - 0.9 * (1 - 0.35)) < 1e-9)
+
+  // 刚过阈值：降权明显小于打满。
+  const edge = applyRepetitionPenalty({ confidence: 0.9, similarity: 0.86, threshold: 0.85, penalty: 0.35 })
+  assert.ok(edge.penalty > 0 && edge.penalty < full.penalty)
+
+  // 力度为 0 等于关闭。
+  const off = applyRepetitionPenalty({ confidence: 0.9, similarity: 1, threshold: 0.85, penalty: 0 })
+  assert.equal(off.applied, false)
+
+  // 阈值到 1 时只有完全一模一样才降权。
+  const strict = applyRepetitionPenalty({ confidence: 0.9, similarity: 0.99, threshold: 1, penalty: 0.35 })
+  assert.deepEqual(strict.applied, false)
+})
+
+/** 造一个「同一来源、已有几条我的回复」的服务实例。 */
+function seedRepliedService({ config = {}, replies = [] } = {}) {
+  const service = new DingTalkBridgeService(makeCtx(), { autoSuggest: false, autoReply: false, remoteContext: false, ...config })
+  const base = Date.now() - 60_000
+  service.ingest('profile-1', dmEvent({ event_id: 'in-1', message_id: 'in-1', content: '帮我写下周报', create_time: base }))
+  const first = service.state.messages[0]
+  replies.forEach((text, index) => {
+    service.remember(first, { direction: 'out', text, at: base + (index + 1) * 1000, key: `out-${index}` })
+  })
+  service.ingest('profile-1', dmEvent({ event_id: 'in-2', message_id: 'in-2', content: '好的', create_time: base + 30_000 }))
+  const record = service.state.messages.find((item) => item.messageId === 'in-2')
+  return { service, record }
+}
+
+test('assessRepetition：确认语句 + 上一条回复高度相似才降权', () => {
+  const { service, record } = seedRepliedService({ replies: ['我下午看完周报再回复你'] })
+  const repeat = service.assessRepetition(record, '我下午看完周报再回复你', 0.9)
+  assert.equal(repeat.applied, true)
+  assert.equal(repeat.ack, true)
+  assert.equal(repeat.rawConfidence, 0.9)
+  assert.ok(repeat.confidence < 0.9)
+  assert.equal(repeat.similarity, 1)
+})
+
+test('assessRepetition：对方不是确认语句时不降权', () => {
+  const { service, record } = seedRepliedService({ replies: ['我下午看完周报再回复你'] })
+  record.text = '周报什么时候能给我？'
+  const repeat = service.assessRepetition(record, '我下午看完周报再回复你', 0.9)
+  assert.equal(repeat.applied, false)
+  assert.equal(repeat.confidence, 0.9)
+})
+
+test('assessRepetition：回复与历史不相似时不降权', () => {
+  const { service, record } = seedRepliedService({ replies: ['我下午看完周报再回复你'] })
+  const repeat = service.assessRepetition(record, '好的，明天上午十点我们在三楼会议室过一遍', 0.9)
+  assert.equal(repeat.applied, false)
+  assert.equal(repeat.confidence, 0.9)
+})
+
+test('assessRepetition：dupThreshold 为 0 时功能整体关闭', () => {
+  const { service, record } = seedRepliedService({ config: { dupThreshold: 0 }, replies: ['我下午看完周报再回复你'] })
+  const repeat = service.assessRepetition(record, '我下午看完周报再回复你', 0.9)
+  assert.equal(repeat.applied, false)
+  assert.equal(repeat.confidence, 0.9)
+})
+
+test('assessRepetition：dupOnlyOnAck 关闭后非确认语句也会判重', () => {
+  const { service, record } = seedRepliedService({
+    config: { dupOnlyOnAck: false },
+    replies: ['我下午看完周报再回复你'],
+  })
+  record.text = '那周报呢'
+  const repeat = service.assessRepetition(record, '我下午看完周报再回复你', 0.9)
+  assert.equal(repeat.ack, false)
+  assert.equal(repeat.applied, true)
+  assert.ok(repeat.confidence < 0.9)
+})
+
+test('refreshSuggestion 把重复降权写进建议（置信度掉到阈值以下转人工）', async () => {
+  await useFreshHome()
+  const llmText = '{"reply":"我下午看完周报再回复你","confidence":0.9,"needsHuman":false,"reason":"常见请求"}'
+  const service = new DingTalkBridgeService(makeCtx({ llmText }), {
+    autoSuggest: false,
+    autoReply: true,
+    minConfidence: 0.72,
+    notifyModal: true,
+    remoteContext: false,
+  })
+  // 造的是「几十秒前就收到」的消息，比本次开启时间还早；清零时间戳走
+  // 「老状态文件 → 一直开着」的分支，让 canAutoReply 放行（这里只想验证降权后的判定）。
+  service.state.autoReplyAt = 0
+  const base = Date.now() - 60_000
+  service.ingest('profile-1', dmEvent({ event_id: 'r-1', message_id: 'r-1', content: '帮忙写下周报', create_time: base }))
+  service.remember(service.state.messages[0], {
+    direction: 'out',
+    text: '我下午看完周报再回复你',
+    at: base + 1000,
+    key: 'out-r-1',
+  })
+  service.ingest('profile-1', dmEvent({ event_id: 'r-2', message_id: 'r-2', content: '好的', create_time: base + 30_000 }))
+  const id = service.state.messages.find((item) => item.messageId === 'r-2').id
+
+  await service.refreshSuggestion(id)
+
+  const message = service.state.messages.find((item) => item.messageId === 'r-2')
+  assert.equal(message.suggestion.rawConfidence, 0.9)
+  assert.equal(message.suggestion.confidence < 0.72, true)
+  assert.equal(message.suggestion.repeat.applied, true)
+  // 打过折之后掉到阈值以下：这条不再自动发送，转人工确认。
+  assert.equal(message.status, 'needs-human')
+  assert.equal(message.reply, null)
+})
+
+test('重复降权阈值可以保存并跨重启生效', async () => {
+  await useFreshHome()
+  const ctx = makeCtx()
+  const service = new DingTalkBridgeService(ctx, {})
+  await service.handleAction(ctx, { type: 'set-dup-threshold', value: 0.5 })
+  await service.handleAction(ctx, { type: 'set-dup-penalty', value: 0.6 })
+  assert.equal(service.snapshot().dupThreshold, 0.5)
+  assert.equal(service.snapshot().dupPenalty, 0.6)
+
+  const reloaded = new DingTalkBridgeService(ctx, {})
+  await reloaded.loadState()
+  assert.equal(reloaded.config.dupThreshold, 0.5)
+  assert.equal(reloaded.config.dupPenalty, 0.6)
+  assert.equal(reloaded.snapshot().dupThreshold, 0.5)
+  assert.equal(reloaded.snapshot().dupOnlyOnAck, true)
+})
+
+test('重复降权的两个滑杆都被夹在合法区间', async () => {
+  await useFreshHome()
+  const ctx = makeCtx()
+  const service = new DingTalkBridgeService(ctx, {})
+  await service.handleAction(ctx, { type: 'set-dup-threshold', value: 5 })
+  assert.equal(service.snapshot().dupThreshold, 1)
+  await service.handleAction(ctx, { type: 'set-dup-threshold', value: -1 })
+  assert.equal(service.snapshot().dupThreshold, 0)
+  await service.handleAction(ctx, { type: 'set-dup-penalty', value: 3 })
+  assert.equal(service.snapshot().dupPenalty, 0.9)
+  await service.handleAction(ctx, { type: 'set-dup-penalty', value: -2 })
+  assert.equal(service.snapshot().dupPenalty, 0)
 })

@@ -43,6 +43,48 @@ export const Config = Schema.object({
     .default(0.72)
     .description('自动回复的置信度阈值。模型自评低于该值、或认为需要人工判断时，改为弹框等待确认。'),
 
+  dupThreshold: Schema.number()
+    .min(0)
+    .max(1)
+    .default(0.85)
+    .description(
+      '重复回复阈值：本次回复与本来源我最近几条回复的相似度达到该值（0.85 = 85%）时触发降权。设为 0 可完全关闭这个功能。',
+    ),
+
+  dupPenalty: Schema.number()
+    .min(0)
+    .max(0.9)
+    .default(0.35)
+    .description(
+      '重复回复的降权力度（0–0.9，默认 0.35）：相似度刚好达到阈值时几乎不降权，完全重复时按该比例打折，乘以原置信度。打折后低于自动回复阈值就转人工。',
+    ),
+
+  dupWindow: Schema.number()
+    .min(1)
+    .max(10)
+    .default(3)
+    .description('往回比对多少条我自己发过的回复（默认 3 条）。'),
+
+  dupOnlyOnAck: Schema.boolean()
+    .default(true)
+    .description(
+      '只在对方发来确认语句（好的 / 收到 / 谢谢 之类）时才判定重复。关闭后任何消息重复都会降权，误伤更多，一般不用关。',
+    ),
+
+  dupAckMaxLength: Schema.number()
+    .min(2)
+    .max(20)
+    .default(6)
+    .description('确认语句的最大长度（字符数，默认 6）。超过这个长度就不是「好的」「收到」这类短确认了。'),
+
+  dupMinLength: Schema.number()
+    .min(4)
+    .max(40)
+    .default(8)
+    .description(
+      '相似度比较的最短长度（默认 8 个字符）。短于该长度的回复只认「完全相同」，避免「好的」和「好吧」被误判成重复。',
+    ),
+
   contextMessages: Schema.number()
     .min(1)
     .max(20)

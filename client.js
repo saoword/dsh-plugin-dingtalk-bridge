@@ -24,7 +24,7 @@ window.__ModuleLoader__.load({
     const POLL_MS = 5000
     const SOFT_POLL_MS = 30000
     // 与 package.json 的 version 保持一致：宿主上报的 build 前缀对不上，说明 DSH 还在跑旧宿主代码。
-    const CLIENT_BUILD = '0.4.9'
+    const CLIENT_BUILD = '0.5.0'
     // 源码仓库（GitHub）：Star 与 Issue 入口都指向这里
     const REPO_URL = 'https://github.com/gcggcg/dsh-plugin-dingtalk-bridge'
     const ISSUES_URL = `${REPO_URL}/issues`
@@ -575,6 +575,22 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * 重复降权的说明文案（为空表示没被判为重复）。
+     * 置信度已经被打过折了，这里必须把「打折前是多少、为什么打折」说清楚，
+     * 否则用户看到 48% 会以为模型本身没把握，转头去调阈值反而错怪了模型。
+     */
+    function repeatNote(suggestion) {
+      const repeat = suggestion && suggestion.repeat
+      if (!repeat || repeat.applied !== true) return ''
+      const raw = confidenceText(repeat.rawConfidence)
+      const now = confidenceText(repeat.confidence)
+      const similarity = confidenceText(repeat.similarity)
+      const penalty = confidenceText(repeat.penalty)
+      const because = repeat.ack ? '对方是确认语句、' : ''
+      return ` · ${because}与最近回复重复度 ${similarity}，置信度 ${raw}→${now}（降权 ${penalty}）`
+    }
+
+    /**
      * 当前模型能不能看图（来自 host 的探测结果）。
      * 只看图不分析时也要讲清楚原因，避免用户以为图片坏了。
      */
@@ -1001,6 +1017,7 @@ window.__ModuleLoader__.load({
                       h('span', { className: 'dsh-dt-dot', 'data-state': 'online' }),
                       `建议置信度 ${confidenceText(message.suggestion.confidence)}`,
                       message.suggestion.needsHuman ? ' · 需人工确认' : '',
+                      repeatNote(message.suggestion),
                       Number(message.suggestion.contextCount) > 0
                         ? ` · 参考本来源 ${Number(message.suggestion.contextCount)} 条上下文`
                         : '',
@@ -1077,6 +1094,10 @@ window.__ModuleLoader__.load({
       [
         '可信度阈值',
         '开关下方的滑杆：建议置信度达到阈值且 AI 判断明确才会自动发出，低于阈值一律转人工确认；拖动即时生效并自动保存（40%–100%）。',
+      ],
+      [
+        '重复回复降权',
+        '对方只回了「好 / 收到 / 可以」这类确认语句时，如果这次的建议回复跟最近几条我发出去的回复高度相似，说明又是一句「收到」式复读 —— 此时按「重复阈值」判重、按「降权力度」把置信度打折（默认相似度 ≥ 85% 判重、打掉 35%），打过折仍高于阈值才会自动发，否则转人工确认。阈值拖到 0% 即关闭。两项阈值都在自动回复卡片里，也可改配置 dupThreshold / dupPenalty / dupWindow / dupOnlyOnAck。',
       ],
       ['匹配度', '每条消息都会标出模型对该回复的自评匹配度；自动回复的消息还会注明「达到阈值自动发送」。'],
       [
@@ -1200,6 +1221,137 @@ window.__ModuleLoader__.load({
 
     // 上下文窗口可选项：2–20 条，默认 5 条（与 config.windowMessages 的取值范围一致）。
     const WINDOW_OPTIONS = [2, 3, 5, 8, 10, 15, 20]
+
+    /**
+     * 百分比滑杆的三件套：本地预览值（跟手）→ 松手落库 → 等宿主确认。
+     * 抽成 hook 是因为「自动回复阈值 / 重复阈值 / 降权力度」三个滑杆逻辑完全一样，
+     * 复制三遍迟早会有一处忘了同步 pending 状态，导致松手后数值跳回旧值。
+     *
+     * @param {object} options
+     * @param {number} options.saved  宿主当前的百分比值（整数）
+     * @param {number} options.min    滑杆最小值（百分比）
+     * @param {number} options.max    滑杆最大值（百分比）
+     * @param {number} options.step   步进
+     * @param {string} options.action 提交给宿主的动作名
+     * @param {string} options.field  宿主返回 state 里对应的字段名（用来确认是否保存成功）
+     * @param {string} options.label  出错提示里的中文名
+     */
+    function usePercentSlider({ saved, min, max, step = 1, action, field, label }) {
+      const [draft, setDraft] = useState(null)
+      const [pending, setPending] = useState(null)
+      const [dragging, setDragging] = useState(false)
+      const [error, setError] = useState('')
+      // 已经提交过的值：一次拖动会连着触发 pointerup + mouseup + blur，靠它去重，
+      // 否则同样的值会被 POST 两三次（还会把「保存失败」误报出来）。
+      const lastSent = useRef(null)
+      const clamp = useCallback(
+        (value) => {
+          const number = Math.round((Number(value) || 0) / step) * step
+          return Math.max(min, Math.min(max, number))
+        },
+        [max, min, step],
+      )
+      // 宿主已经确认到刚提交的值：清掉 pending，让显示回到「真实值」。
+      useEffect(() => {
+        if (pending !== null && saved === pending) setPending(null)
+      }, [pending, saved])
+      const pct = Math.round(draft !== null ? draft : pending !== null ? pending : saved)
+      const commit = useCallback(
+        (value) => {
+          const next = clamp(value)
+          setDraft(null)
+          setError('')
+          // 和宿主当前值一样、或这次手势已经提交过：一句话都不发。
+          if (next === saved || next === lastSent.current) {
+            if (next === saved) setPending(null)
+            return Promise.resolve({})
+          }
+          lastSent.current = next
+          setPending(next)
+          return postAction({ type: action, value: next / 100 }).then((data) => {
+            const actual =
+              data && data.state && typeof data.state[field] === 'number' ? Math.round(data.state[field] * 100) : null
+            if (actual === null || actual !== next) {
+              // 没存上就把去重标记还回去，用户再拖到同一个值还能重试。
+              lastSent.current = null
+              setError(`${label} ${next}% 没能保存（宿主返回 ${actual === null ? '空响应' : `${actual}%`}），请看页面顶部的错误提示。`)
+            }
+            return data
+          })
+        },
+        [action, clamp, field, label, saved],
+      )
+      const preview = useCallback(
+        (value) => {
+          setDragging(true)
+          setDraft(clamp(value))
+        },
+        [clamp],
+      )
+      const finish = useCallback(
+        (value) => {
+          setDragging(false)
+          setDraft(null)
+          commit(value)
+        },
+        [commit],
+      )
+      return { pct, dragging, commit, preview, finish, error }
+    }
+
+    /**
+     * 百分比滑杆的展示层：只吃 usePercentSlider 的返回值，不自己存状态。
+     * 把「标签 + 滑杆 + 刻度 + 当前值」摆一套，三个阈值共用，样式和交互就不会各处走样。
+     */
+    function PercentSlider(props) {
+      const { label, slider, min, max, ticks, disabled, ariaLabel, title, hint } = props
+      const range = Array.isArray(ticks) && ticks.length ? ticks : [`${min}%`, `${max}%`]
+      return h(
+        'div',
+        { style: { display: 'flex', alignItems: 'center', gap: 9, flexWrap: 'wrap' } },
+        h('span', { className: 'dsh-dt-hint', style: { whiteSpace: 'nowrap' } }, label),
+        h(
+          'div',
+          { style: { display: 'flex', flexDirection: 'column', gap: 1 } },
+          h('input', {
+            className: 'dsh-dt-range',
+            type: 'range',
+            min,
+            max,
+            step: props.step || 1,
+            value: slider.pct,
+            disabled: Boolean(disabled),
+            'aria-label': ariaLabel || label,
+            title: title || '',
+            onChange: (event) => slider.preview(event.target.value),
+            onPointerUp: (event) => slider.finish(event.currentTarget.value),
+            onMouseUp: (event) => slider.finish(event.currentTarget.value),
+            onTouchEnd: (event) => slider.finish(event.currentTarget.value),
+            onKeyUp: (event) => slider.finish(event.currentTarget.value),
+            onBlur: (event) => {
+              // 只补一次「键盘调整后失焦」的场景；拖动/预览中由上面的 up 事件收尾。
+              if (slider.dragging) slider.finish(event.currentTarget.value)
+            },
+          }),
+          h('div', { className: 'dsh-dt-ticks' }, range.map((text, index) => h('span', { key: index }, text))),
+        ),
+        h(
+          'b',
+          {
+            style: {
+              fontSize: 13,
+              fontVariantNumeric: 'tabular-nums',
+              minWidth: 38,
+              color: disabled ? C.sub : C.brand,
+            },
+          },
+          `${slider.pct}%`,
+        ),
+        hint
+          ? h('span', { className: 'dsh-dt-hint', style: { whiteSpace: 'nowrap', opacity: disabled ? 0.6 : 1 } }, hint)
+          : null,
+      )
+    }
 
     // 来源筛选条：折叠时只显示「全部来源 + 计数最高的 5 个 + 还有 N 个」，
     // 不会因为来源变多而把后面的来源悄悄挤出可视区；展开后变成可换行、可搜索、可滚动的面板。
@@ -1489,9 +1641,6 @@ window.__ModuleLoader__.load({
       const [sourceFilter, setSourceFilter] = useState('')
       const [helpOpen, setHelpOpen] = useState(false)
       const [busyId, setBusyId] = useState('')
-      const [thresholdDraft, setThresholdDraft] = useState(null)
-      const [pendingThreshold, setPendingThreshold] = useState(null)
-      const [thresholdError, setThresholdError] = useState('')
       const [installBusy, setInstallBusy] = useState('')
 
       const messages = useMemo(() => (state && Array.isArray(state.messages) ? state.messages : []), [state])
@@ -1501,46 +1650,39 @@ window.__ModuleLoader__.load({
       const minConfidence = state && typeof state.minConfidence === 'number' ? state.minConfidence : 0.72
       const savedPct = Math.round(minConfidence * 100)
       // 滑杆用「百分数」当单位，state.minConfidence 是 0~1，两套单位不能相乘（否则 57 → 5700%）。
-      // pendingThreshold：刚提交、还没被宿主确认的值，先显示它，避免「松手就跳回旧值」。
-      useEffect(() => {
-        if (pendingThreshold !== null && savedPct === pendingThreshold) setPendingThreshold(null)
-      }, [pendingThreshold, savedPct])
-      const thresholdPct = Math.round(
-        thresholdDraft !== null ? thresholdDraft : pendingThreshold !== null ? pendingThreshold : savedPct,
+      const threshold = usePercentSlider({
+        saved: savedPct,
+        min: 40,
+        max: 100,
+        action: 'set-min-confidence',
+        field: 'minConfidence',
+        label: '阈值',
+      })
+      const thresholdPct = threshold.pct
+      const thresholdError = threshold.error
+
+      // 重复回复检测：阈值滑杆拖到 0% 即关闭该功能；力度决定命中后置信度打几折。
+      const dupThresholdPct = Math.round(
+        (state && typeof state.dupThreshold === 'number' ? state.dupThreshold : 0.85) * 100,
       )
-      const commitThreshold = useCallback((percent) => {
-        const next = Math.max(40, Math.min(100, Math.round(Number(percent) || 0)))
-        setThresholdDraft(null)
-        setPendingThreshold(next)
-        setThresholdError('')
-        return postAction({ type: 'set-min-confidence', value: next / 100 }).then((data) => {
-          const actual =
-            data && data.state && typeof data.state.minConfidence === 'number'
-              ? Math.round(data.state.minConfidence * 100)
-              : null
-          if (actual === null || actual !== next) {
-            setThresholdError(
-              `阈值 ${next}% 没能保存（宿主返回 ${actual === null ? '空响应' : `${actual}%`}），请看页面顶部的错误提示。`,
-            )
-          }
-          return data
-        })
-      }, [])
-      // 拖动过程只改本地值（跟手、不打断手势），松手/失焦/键盘调整时才落库。
-      const [dragging, setDragging] = useState(false)
-      const previewThreshold = useCallback((percent) => {
-        const next = Math.max(40, Math.min(100, Math.round(Number(percent) || 0)))
-        setThresholdDraft(next)
-      }, [])
-      const finishThreshold = useCallback(
-        (percent) => {
-          setDragging(false)
-          const next = Math.max(40, Math.min(100, Math.round(Number(percent) || 0)))
-          setThresholdDraft(null)
-          commitThreshold(next)
-        },
-        [commitThreshold],
-      )
+      const dupThreshold = usePercentSlider({
+        saved: dupThresholdPct,
+        min: 0,
+        max: 100,
+        action: 'set-dup-threshold',
+        field: 'dupThreshold',
+        label: '重复阈值',
+      })
+      const dupPenaltyPct = Math.round((state && typeof state.dupPenalty === 'number' ? state.dupPenalty : 0.35) * 100)
+      const dupPenalty = usePercentSlider({
+        saved: dupPenaltyPct,
+        min: 0,
+        max: 90,
+        step: 5,
+        action: 'set-dup-penalty',
+        field: 'dupPenalty',
+        label: '降权力度',
+      })
 
       // 上下文窗口长度：每个来源各留最近 N 条，选中即保存（宿主会立刻裁剪已有窗口）。
       const windowMessages =
@@ -1942,41 +2084,40 @@ window.__ModuleLoader__.load({
           h(
             'div',
             { className: 'dsh-dt-autocfg-extra' },
-            h(
-              'div',
-              { style: { display: 'flex', alignItems: 'center', gap: 9, flexWrap: 'wrap' } },
-              h('span', { className: 'dsh-dt-hint', style: { whiteSpace: 'nowrap' } }, '自动回复阈值'),
-              h(
-                'div',
-                { style: { display: 'flex', flexDirection: 'column', gap: 1 } },
-                h('input', {
-                  className: 'dsh-dt-range',
-                  type: 'range',
-                  min: 40,
-                  max: 100,
-                  step: 1,
-                  value: thresholdPct,
-                  disabled: !autoReply,
-                  'aria-label': '自动回复可信度阈值',
-                  title: autoReply
-                    ? '建议置信度达到该阈值且判断明确时，AI 直接替你回复'
-                    : '开启自动回复后才会生效',
-                  onChange: (event) => {
-                    setDragging(true)
-                    previewThreshold(event.target.value)
-                  },
-                  onPointerUp: (event) => finishThreshold(event.currentTarget.value),
-                  onMouseUp: (event) => finishThreshold(event.currentTarget.value),
-                  onTouchEnd: (event) => finishThreshold(event.currentTarget.value),
-                  onKeyUp: (event) => finishThreshold(event.currentTarget.value),
-                  onBlur: (event) => {
-                    if (dragging || thresholdDraft !== null) finishThreshold(event.currentTarget.value)
-                  },
-                }),
-                h('div', { className: 'dsh-dt-ticks' }, h('span', null, '40%'), h('span', null, '70%'), h('span', null, '100%')),
-              ),
-              h('b', { style: { fontSize: 13, fontVariantNumeric: 'tabular-nums', minWidth: 38, color: autoReply ? C.brand : C.sub } }, `${thresholdPct}%`),
-            ),
+            h(PercentSlider, {
+              label: '自动回复阈值',
+              slider: threshold,
+              min: 40,
+              max: 100,
+              ticks: ['40%', '70%', '100%'],
+              disabled: !autoReply,
+              ariaLabel: '自动回复可信度阈值',
+              title: autoReply
+                ? '建议置信度达到该阈值且判断明确时，AI 直接替你回复'
+                : '开启自动回复后才会生效',
+            }),
+            h(PercentSlider, {
+              label: '重复阈值',
+              slider: dupThreshold,
+              min: 0,
+              max: 100,
+              ticks: ['关闭', '85%', '100%'],
+              disabled: !autoReply,
+              ariaLabel: '重复回复检测阈值',
+              title: '对方只回了「好/收到」这类确认语句，且我的建议回复与最近回复高度相似时，按该相似度判定为重复并降权',
+              hint: dupThreshold.pct === 0 ? '已关闭重复检测' : '',
+            }),
+            h(PercentSlider, {
+              label: '降权力度',
+              slider: dupPenalty,
+              min: 0,
+              max: 90,
+              step: 5,
+              ticks: ['0%', '50%', '90%'],
+              disabled: !autoReply,
+              ariaLabel: '重复回复降权力度',
+              title: '判定为重复时把置信度按该比例打折；打满时正好命中阈值也会挤到阈值以下，转为人工确认',
+            }),
             h(
               'div',
               { style: { display: 'flex', alignItems: 'center', gap: 7 } },
@@ -2004,11 +2145,21 @@ window.__ModuleLoader__.load({
               'div',
               { className: 'dsh-dt-hint', style: { width: '100%', opacity: autoReply ? 1 : 0.6 } },
               autoReply
-                ? `置信度 ≥ ${thresholdPct}% 且模型判断明确时自动发送；低于阈值会弹框请你确认`
+                ? `置信度 ≥ ${thresholdPct}% 且模型判断明确时自动发送；低于阈值会弹框请你确认${
+                    dupThreshold.pct > 0
+                      ? `。对方回复确认语句且与最近回复相似度 ≥ ${dupThreshold.pct}% 时，置信度再降 ${dupPenalty.pct}%`
+                      : ''
+                  }`
                 : '阈值仅在开启自动回复后生效',
             ),
             thresholdError !== ''
               ? h('div', { className: 'dsh-dt-hint', style: { width: '100%', color: C.error } }, thresholdError)
+              : null,
+            dupThreshold.error !== ''
+              ? h('div', { className: 'dsh-dt-hint', style: { width: '100%', color: C.error } }, dupThreshold.error)
+              : null,
+            dupPenalty.error !== ''
+              ? h('div', { className: 'dsh-dt-hint', style: { width: '100%', color: C.error } }, dupPenalty.error)
               : null,
           ),
         ),
@@ -2562,6 +2713,16 @@ window.__ModuleLoader__.load({
         ['重新授权前先退出旧组织', state ? (state.loginReset === false ? '已关闭（会保留旧组织、追加新组织）' : '已开启（只保留本次新授权的组织）') : '—'],
         ['自动回复', state ? (state.autoReply ? '已开启（AI 判断后自动发送）' : '已关闭（逐条手动确认）') : '—'],
         ['自动回复阈值', state ? `${confidenceText(state.minConfidence)}（收件箱顶部可调）` : '—'],
+        [
+          '重复回复降权',
+          state
+            ? state.dupThreshold > 0
+              ? `相似度 ≥ ${confidenceText(state.dupThreshold)} 判为重复，置信度打 ${confidenceText(state.dupPenalty)} 折${
+                  state.dupOnlyOnAck === false ? '（不限于确认语句）' : '（仅对方回确认语句时）'
+                }（收件箱顶部可调）`
+              : '已关闭（收件箱顶部可调）'
+            : '—',
+        ],
         ['建议回复模型', modelText],
         [
           '图片识别',

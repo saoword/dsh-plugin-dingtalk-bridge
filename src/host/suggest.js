@@ -79,6 +79,137 @@ export function cleanReplies(list, max = 5) {
   return out
 }
 
+// ------------------------------------------------------------------ 重复回复检测
+//
+// 「又回了一遍同样的话」是自动回复最容易露馅的地方：对方说「好的」，AI 又回一句
+// 「好的，有问题随时找我」，和上一轮一模一样。这里的思路不是拦下来重写（模型重试贵、
+// 也可能再次重复），而是**降低这条建议的可信度**，让它自然掉到 minConfidence 以下转人工。
+
+/** 归一化：剥掉 @占位符、表情、标点、空白与大小写差异，只留用于比较的实义字符。 */
+export function normalizeReply(text) {
+  return String(text ?? '')
+    .replace(/<@[^>]*>/g, ' ')
+    .replace(/\[[^\]]{1,12}\]/g, ' ')
+    .replace(/[\s\p{P}\p{S}]+/gu, '')
+    .toLowerCase()
+}
+
+/**
+ * 两条回复的相似度（字符二元组 Dice 系数，0~1）。
+ * 归一化后完全相同直接给 1；任一侧不足 2 个字符时只能靠完全相等命中。
+ */
+export function replySimilarity(a, b) {
+  const left = normalizeReply(a)
+  const right = normalizeReply(b)
+  if (left === '' || right === '') return 0
+  if (left === right) return 1
+  if (left.length < 2 || right.length < 2) return 0
+  const grams = (value) => {
+    const map = new Map()
+    for (let index = 0; index + 1 < value.length; index += 1) {
+      const gram = value.slice(index, index + 2)
+      map.set(gram, (map.get(gram) ?? 0) + 1)
+    }
+    return map
+  }
+  const first = grams(left)
+  const second = grams(right)
+  let shared = 0
+  for (const [gram, count] of first) {
+    const other = second.get(gram)
+    if (other) shared += Math.min(count, other)
+  }
+  const total = left.length - 1 + (right.length - 1)
+  return total > 0 ? Math.min(1, (2 * shared) / total) : 0
+}
+
+// 确认语句词表。刻意保持窄口径：宁可漏判（没有降权、照常回复），也不要误伤
+// 「虽然是短句但其实在问新问题」的消息。
+const ACK_WORDS = [
+  '好的', '好滴', '好嘞', '好吧', '好呀', '好哒', '好',
+  '嗯嗯', '嗯', '恩', '哦', '噢', '喔',
+  '行吧', '行', '可以了', '可以的', '可以', '没问题', '没问题的',
+  '收到了', '收到', '明白了', '明白', '知道了', '知道',
+  '懂了', '了解了', '了解', '谢谢', '多谢', '感谢', '谢了',
+  '辛苦了', '辛苦', '麻烦你了', '麻烦了',
+  '没事', '不用了', '不需要了', '不用', '算了',
+  'okay', 'ok', 'kk', 'k',
+]
+
+// 词后允许追加的语气词，例：「好的呀」「谢谢啦」「行吧」。
+const ACK_TAIL = /^[了的呀啊哦吧哈呢嘛哟啦儿哇]*$/
+
+// 出现这些说明对方在提新要求或转折，不是单纯确认。
+const ACK_NEGATIVE = /(但是|不过|可是|如果|假如|帮我|麻烦帮|请帮|需要你|能不能|可不可以|怎么办|为什么|如何|怎么)/
+
+/**
+ * 判断对方这次发来的是不是「确认语句」（好的 / 收到 / 谢谢 之类）。
+ * 只要有一丝像新问题（问号、数字、金额、链接、转折词、超长），就一律不算。
+ */
+export function isAckMessage(text, { maxLength = 6 } = {}) {
+  const raw = String(text ?? '')
+  if (raw.trim() === '') return false
+  if (/[？?]/.test(raw)) return false
+  if (/\d/.test(raw)) return false
+  if (/(https?:\/\/|www\.|[\w.+-]+@[\w-]+\.[\w.]+)/i.test(raw)) return false
+  const norm = normalizeReply(raw)
+  if (norm === '') return false
+  const limit = Math.max(2, Math.round(Number(maxLength) || 6))
+  if (norm.length > limit) return false
+  if (ACK_NEGATIVE.test(norm)) return false
+  for (const word of ACK_WORDS) {
+    if (norm === word) return true
+    if (norm.startsWith(word) && ACK_TAIL.test(norm.slice(word.length))) return true
+  }
+  return false
+}
+
+/**
+ * 在一组历史回复里找与本次最相似的一条。
+ * 归一化后短于 `minLength` 的回复只认「完全相同」，避免「好的/好」这类短句被 bigram 误判。
+ * @returns {null|{similarity:number, matched:string}}
+ */
+export function findRepeatedReply(text, candidates, { threshold = 0.85, minLength = 8 } = {}) {
+  const target = normalizeReply(text)
+  if (target === '') return null
+  const limit = Math.min(1, Math.max(0, Number(threshold) || 0))
+  const floor = Math.max(1, Math.round(Number(minLength) || 8))
+  let best = null
+  for (const item of Array.isArray(candidates) ? candidates : []) {
+    const other = String(item ?? '')
+    const otherNorm = normalizeReply(other)
+    if (otherNorm === '') continue
+    if (otherNorm !== target && (target.length < floor || otherNorm.length < floor)) continue
+    const similarity = replySimilarity(other, text)
+    if (similarity < limit) continue
+    if (best === null || similarity > best.similarity) best = { similarity, matched: other.slice(0, 200) }
+  }
+  return best
+}
+
+/**
+ * 按相似度把置信度往下打折（乘法，避免高置信度的回复被一刀切）。
+ * 刚过阈值时几乎不降权，完全相同时打满 `penalty`。
+ * @returns {{confidence:number, penalty:number, applied:boolean}}
+ */
+export function applyRepetitionPenalty({ confidence, similarity, threshold = 0.85, penalty = 0.35 }) {
+  const base = typeof confidence === 'number' ? confidence : Number.parseFloat(String(confidence ?? ''))
+  const strength = Math.min(0.9, Math.max(0, Number(penalty) || 0))
+  const limit = Math.min(1, Math.max(0, Number(threshold) || 0))
+  const score = Math.min(1, Math.max(0, Number(similarity) || 0))
+  if (!Number.isFinite(base) || strength <= 0 || score < limit) {
+    return { confidence: Number.isFinite(base) ? base : 0, penalty: 0, applied: false }
+  }
+  const span = Math.max(1e-6, 1 - limit)
+  const ratio = Math.min(1, Math.max(0, (score - limit) / span))
+  const applied = strength * ratio
+  return {
+    confidence: Math.min(1, Math.max(0, base * (1 - applied))),
+    penalty: applied,
+    applied: applied > 0,
+  }
+}
+
 /**
  * 解析模型输出。
  * @returns {{ok:boolean, reply:string, replies:string[], confidence:number, needsHuman:boolean, reason:string, format:'json'|'text'|'empty'}}
